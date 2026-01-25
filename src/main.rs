@@ -1,4 +1,5 @@
 use mnjwt::crypto::hmac::hmac_sha256;
+use mnjwt::jwt::base64url::base64url_encoded;
 
 fn to_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -13,4 +14,6 @@ fn main() {
     let msg = b"hello";
     let mac = hmac_sha256(key, msg);
     println!("HMAC-SHA256 = {}", to_hex(&mac));
+
+    println!("{}", base64url_encoded(br#"{"alg":"HS256","typ":"JWT"}"#));
 }
