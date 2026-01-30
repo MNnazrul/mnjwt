@@ -1,28 +1,9 @@
-//! SHA-256 implementation (no external crates).
-//!
-//! What it does (FIPS 180-4 high level):
-//! 1) Pad the message (append 1 bit, zeros, then 64-bit length)
-//! 2) Split into 512-bit (64-byte) blocks
-//! 3) For each block:
-//!    - Build message schedule W[0..64]
-//!    - Run 64 rounds of compression with constants K[0..64]
-//!    - Update the running hash state H0..H7
-//! 4) Output final digest = H0||H1||...||H7 (32 bytes)
-
-/// Compute SHA-256 digest for `input`.
-///
-/// # Returns
-/// 32-byte hash (256-bit).
 pub fn sha256(input: &[u8]) -> [u8; 32] {
-    // Initial hash values (H0..H7)
-    // First 32 bits of fractional parts of sqrt(primes 2..19)
     let mut h: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
 
-    // Round constants K[0..64]
-    // First 32 bits of fractional parts of cbrt(primes 2..311)
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -36,21 +17,16 @@ pub fn sha256(input: &[u8]) -> [u8; 32] {
         0xc67178f2,
     ];
 
-    // 1) Pad message
     let padded = pad_message(input);
 
-    // 2) Process each 64-byte block
     for block in padded.chunks(64) {
-        // 2a) Create message schedule W[0..64]
         let mut w = [0u32; 64];
 
-        // First 16 words from the block (big-endian)
         for i in 0..16 {
             let j = i * 4;
             w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
         }
 
-        // Extend remaining words
         for i in 16..64 {
             let s0 = small_sigma0(w[i - 15]);
             let s1 = small_sigma1(w[i - 2]);
@@ -60,7 +36,6 @@ pub fn sha256(input: &[u8]) -> [u8; 32] {
                 .wrapping_add(s1);
         }
 
-        // 3) Working variables a..h start from current hash state
         let mut a = h[0];
         let mut b = h[1];
         let mut c = h[2];
@@ -70,7 +45,6 @@ pub fn sha256(input: &[u8]) -> [u8; 32] {
         let mut g = h[6];
         let mut hh = h[7];
 
-        // 4) Main compression loop (64 rounds)
         for i in 0..64 {
             let t1 = hh
                 .wrapping_add(big_sigma1(e))
@@ -90,7 +64,6 @@ pub fn sha256(input: &[u8]) -> [u8; 32] {
             a = t1.wrapping_add(t2);
         }
 
-        // 5) Update hash state with compressed results
         h[0] = h[0].wrapping_add(a);
         h[1] = h[1].wrapping_add(b);
         h[2] = h[2].wrapping_add(c);
@@ -101,7 +74,6 @@ pub fn sha256(input: &[u8]) -> [u8; 32] {
         h[7] = h[7].wrapping_add(hh);
     }
 
-    // 6) Convert H0..H7 (u32) into 32 bytes (big-endian)
     let mut out = [0u8; 32];
     for (i, word) in h.iter().enumerate() {
         out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
@@ -109,60 +81,46 @@ pub fn sha256(input: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Pad input message according to SHA-256:
-/// - append 0x80
-/// - append 0x00 until length % 64 == 56
-/// - append 64-bit big-endian bit-length
 fn pad_message(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len() + 1 + 8 + 64);
     out.extend_from_slice(input);
 
-    // Append '1' bit as 0x80
     out.push(0x80);
 
-    // Pad with zeros until we have 56 bytes mod 64
     while (out.len() % 64) != 56 {
         out.push(0x00);
     }
 
-    // Append original length in bits (64-bit big-endian)
     let bit_len = (input.len() as u64) * 8;
     out.extend_from_slice(&bit_len.to_be_bytes());
 
     out
 }
 
-/// ch(x,y,z) = (x & y) ^ (!x & z)
 fn ch(x: u32, y: u32, z: u32) -> u32 {
     (x & y) ^ ((!x) & z)
 }
 
-/// maj(x,y,z) = (x & y) ^ (x & z) ^ (y & z)
 fn maj(x: u32, y: u32, z: u32) -> u32 {
     (x & y) ^ (x & z) ^ (y & z)
 }
 
-/// Σ0(x) = ROTR^2(x) ^ ROTR^13(x) ^ ROTR^22(x)
 fn big_sigma0(x: u32) -> u32 {
     rotr(x, 2) ^ rotr(x, 13) ^ rotr(x, 22)
 }
 
-/// Σ1(x) = ROTR^6(x) ^ ROTR^11(x) ^ ROTR^25(x)
 fn big_sigma1(x: u32) -> u32 {
     rotr(x, 6) ^ rotr(x, 11) ^ rotr(x, 25)
 }
 
-/// σ0(x) = ROTR^7(x) ^ ROTR^18(x) ^ SHR^3(x)
 fn small_sigma0(x: u32) -> u32 {
     rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3)
 }
 
-/// σ1(x) = ROTR^17(x) ^ ROTR^19(x) ^ SHR^10(x)
 fn small_sigma1(x: u32) -> u32 {
     rotr(x, 17) ^ rotr(x, 19) ^ (x >> 10)
 }
 
-/// Rotate right (circular shift)
 fn rotr(x: u32, n: u32) -> u32 {
     (x >> n) | (x << (32 - n))
 }
