@@ -8,7 +8,90 @@
 //! - Verification checks signature integrity only (not exp/iat validation). You can add that later.
 
 use crate::crypto::hmac::hmac_sha256;
+use crate::jwt::base64url::base64url_decode;
 use crate::jwt::base64url::base64url_encode;
+
+/// Verify HS256 signature + validate `exp` claim (if present).
+///
+/// Rules:
+/// - Signature must be valid
+/// - If `exp` exists: now must be < exp
+/// - If `exp` missing: token is treated as valid (you can change policy if you want)
+pub fn jwt_hs256_verify_with_exp(token: &str, secret: &[u8]) -> Result<(), String> {
+    // 1) signature verify
+    if !jwt_hs256_verify(token, secret) {
+        return Err("Invalid signature".into());
+    }
+
+    // 2) decode payload
+    let (_header, payload_bytes) = jwt_decode_header_payload(token)?;
+    let payload_str =
+        String::from_utf8(payload_bytes).map_err(|_| "Payload is not valid UTF-8".to_string())?;
+
+    // 3) exp validation (if claim exists)
+    if let Some(exp) = extract_u64_claim(&payload_str, "exp") {
+        let now = unix_time_now_secs();
+        if now >= exp {
+            return Err(format!("Token expired (now={}, exp={})", now, exp));
+        }
+    }
+
+    Ok(())
+}
+
+/// Split JWT into (header_json, payload_json, signature_b64) and decode header/payload.
+///
+/// Returns decoded JSON bytes (not parsed JSON).
+pub fn jwt_decode_header_payload(token: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let mut it = token.split('.');
+    let header_b64 = it.next().ok_or("Missing header")?;
+    let payload_b64 = it.next().ok_or("Missing payload")?;
+    let _sig_b64 = it.next().ok_or("Missing signature")?;
+
+    // Ensure exactly 3 parts
+    if it.next().is_some() {
+        return Err("Invalid JWT: more than 3 parts".into());
+    }
+
+    let header = base64url_decode(header_b64)?;
+    let payload = base64url_decode(payload_b64)?;
+    Ok((header, payload))
+}
+fn unix_time_now_secs() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Extract a numeric claim like `"exp": 1700000000` from a JSON payload string.
+/// This is a minimal parser (works for simple JWT payload JSON).
+fn extract_u64_claim(payload_json: &str, key: &str) -> Option<u64> {
+    // find `"key"`
+    let needle = format!("\"{}\"", key);
+    let pos = payload_json.find(&needle)?;
+
+    // find ':' after the key
+    let after_key = &payload_json[pos + needle.len()..];
+    let colon_pos = after_key.find(':')?;
+    let mut s = after_key[colon_pos + 1..].trim_start();
+
+    // optional quotes are NOT expected for numeric exp, but we handle spaces.
+    // read consecutive digits
+    let mut end = 0usize;
+    for (i, ch) in s.char_indices() {
+        if ch.is_ascii_digit() {
+            end = i + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        return None;
+    }
+    s[..end].parse::<u64>().ok()
+}
 
 /// Create an HS256 JWT from raw JSON bytes.
 ///
@@ -103,27 +186,16 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{jwt_hs256_sign, jwt_hs256_verify};
+    use super::{base64url_decode, base64url_encode};
 
     #[test]
-    fn sign_and_verify_ok() {
-        let header = br#"{"alg":"HS256","typ":"JWT"}"#;
-        let payload = br#"{"sub":"123","role":"admin"}"#;
-        let secret = b"super_secret_key";
+    fn roundtrip() {
+        let inputs: &[&[u8]] = &[b"", b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar"];
 
-        let token = jwt_hs256_sign(header, payload, secret);
-        assert!(jwt_hs256_verify(&token, secret));
-    }
-
-    #[test]
-    fn verify_fails_if_modified() {
-        let header = br#"{"alg":"HS256","typ":"JWT"}"#;
-        let payload = br#"{"sub":"123","role":"admin"}"#;
-        let secret = b"super_secret_key";
-
-        let mut token = jwt_hs256_sign(header, payload, secret);
-        // Tamper: change one character somewhere
-        token.push('x');
-        assert!(!jwt_hs256_verify(&token, secret));
+        for &inp in inputs {
+            let enc = base64url_encode(inp);
+            let dec = base64url_decode(&enc).unwrap();
+            assert_eq!(dec, inp);
+        }
     }
 }

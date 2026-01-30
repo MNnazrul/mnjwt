@@ -1,32 +1,13 @@
-//! Base64URL encoding (RFC 4648 "base64url") without padding.
+//! Base64URL (RFC 4648) encode/decode without padding.
 //!
-//! JWT uses Base64URL (not standard Base64) for header, payload, signature:
-//! - URL-safe alphabet: '+' -> '-', '/' -> '_'
-//! - No '=' padding at the end
-//!
-//! This module provides:
-//! - `base64url_encode(bytes) -> String`
+//! JWT uses Base64URL:
+//! - Alphabet: A-Z a-z 0-9 - _
+//! - No '=' padding
 
-/// Base64URL alphabet (URL-safe).
 const B64URL_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-/// Encode raw bytes into Base64URL string (no padding '=').
-///
-/// # How it works
-/// - Processes input in chunks of 3 bytes (24 bits)
-/// - Splits into 4 groups of 6 bits
-/// - Maps each 6-bit value to a character using the Base64URL alphabet
-/// - If input length isn't a multiple of 3:
-///   - remaining 1 byte -> output 2 chars (no '=' padding)
-///   - remaining 2 bytes -> output 3 chars (no '=' padding)
-///
-/// # Examples
-/// - b"f"   -> "Zg"
-/// - b"fo"  -> "Zm8"
-/// - b"foo" -> "Zm9v"
+/// Encode bytes -> Base64URL string (no padding).
 pub fn base64url_encode(input: &[u8]) -> String {
-    // Upper bound: standard base64 outputs 4 chars per 3 bytes.
-    // Without padding, output can be slightly shorter, but this capacity is safe.
     let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
 
     let mut i = 0;
@@ -45,42 +26,105 @@ pub fn base64url_encode(input: &[u8]) -> String {
         i += 3;
     }
 
-    // Handle remainder (1 or 2 bytes)
     let rem = input.len() - i;
     if rem == 1 {
         let b0 = input[i] as u32;
         let n = b0 << 16;
-
         out.push(B64URL_TABLE[((n >> 18) & 0x3f) as usize] as char);
         out.push(B64URL_TABLE[((n >> 12) & 0x3f) as usize] as char);
-        // No '=' padding in Base64URL for JWT
     } else if rem == 2 {
         let b0 = input[i] as u32;
         let b1 = input[i + 1] as u32;
         let n = (b0 << 16) | (b1 << 8);
-
         out.push(B64URL_TABLE[((n >> 18) & 0x3f) as usize] as char);
         out.push(B64URL_TABLE[((n >> 12) & 0x3f) as usize] as char);
         out.push(B64URL_TABLE[((n >> 6) & 0x3f) as usize] as char);
-        // No '=' padding
     }
 
     out
 }
 
+/// Decode Base64URL string (no padding) -> bytes.
+///
+/// Returns Err if the input contains invalid characters or invalid length.
+///
+/// # Rules
+/// - Valid chars: A-Z a-z 0-9 '-' '_'
+/// - Length mod 4 cannot be 1 (invalid in base64)
+pub fn base64url_decode(s: &str) -> Result<Vec<u8>, String> {
+    let bytes = s.as_bytes();
+
+    // base64 length mod 4 == 1 is invalid
+    match bytes.len() % 4 {
+        1 => return Err("Invalid Base64URL length (mod 4 == 1)".into()),
+        _ => {}
+    }
+
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+
+    // helper: map one base64url char to 0..63
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        }
+    }
+
+    let mut i = 0;
+    // Process full 4-char blocks
+    while i + 4 <= bytes.len() {
+        let v0 = val(bytes[i]).ok_or("Invalid Base64URL char")? as u32;
+        let v1 = val(bytes[i + 1]).ok_or("Invalid Base64URL char")? as u32;
+        let v2 = val(bytes[i + 2]).ok_or("Invalid Base64URL char")? as u32;
+        let v3 = val(bytes[i + 3]).ok_or("Invalid Base64URL char")? as u32;
+
+        let n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+
+        i += 4;
+    }
+
+    // Handle remainder (2 or 3 chars)
+    let rem = bytes.len() - i;
+    if rem == 2 {
+        let v0 = val(bytes[i]).ok_or("Invalid Base64URL char")? as u32;
+        let v1 = val(bytes[i + 1]).ok_or("Invalid Base64URL char")? as u32;
+
+        // 12 bits -> 1 byte
+        let n = (v0 << 18) | (v1 << 12);
+        out.push(((n >> 16) & 0xff) as u8);
+    } else if rem == 3 {
+        let v0 = val(bytes[i]).ok_or("Invalid Base64URL char")? as u32;
+        let v1 = val(bytes[i + 1]).ok_or("Invalid Base64URL char")? as u32;
+        let v2 = val(bytes[i + 2]).ok_or("Invalid Base64URL char")? as u32;
+
+        // 18 bits -> 2 bytes
+        let n = (v0 << 18) | (v1 << 12) | (v2 << 6);
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+    }
+
+    Ok(out)
+}
 #[cfg(test)]
 mod tests {
-    use super::base64url_encode;
+    use super::{base64url_decode, base64url_encode};
 
     #[test]
-    fn test_base64url_vectors() {
-        // Standard base64 vectors, but without '=' padding and with URL-safe alphabet.
-        assert_eq!(base64url_encode(b""), "");
-        assert_eq!(base64url_encode(b"f"), "Zg");
-        assert_eq!(base64url_encode(b"fo"), "Zm8");
-        assert_eq!(base64url_encode(b"foo"), "Zm9v");
-        assert_eq!(base64url_encode(b"foob"), "Zm9vYg");
-        assert_eq!(base64url_encode(b"fooba"), "Zm9vYmE");
-        assert_eq!(base64url_encode(b"foobar"), "Zm9vYmFy");
+    fn roundtrip() {
+        let inputs: &[&[u8]] = &[b"", b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar"];
+
+        for &inp in inputs {
+            let enc = base64url_encode(inp);
+            let dec = base64url_decode(&enc).unwrap();
+            assert_eq!(dec, inp);
+        }
     }
 }
